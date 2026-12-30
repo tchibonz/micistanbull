@@ -1,0 +1,223 @@
+<!doctype html>
+<html lang="tr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Telefon Mikrofon</title>
+<style>
+  body{font-family:system-ui,sans-serif;background:#111;color:#eee;text-align:center;margin:0;padding:24px}
+  button,select{font-size:18px;padding:14px 20px;margin:8px;border-radius:10px;border:0;max-width:100%}
+  input{font-size:16px;padding:8px;margin:4px;width:280px;max-width:90%}
+  button{background:#2e7d32;color:#fff}
+  #durum{font-size:20px;margin:20px}
+  #qr img{background:#fff;padding:8px;margin:12px}
+  a{color:#8ecbff;word-break:break-all}
+  [hidden]{display:none}
+</style>
+</head>
+<body>
+<h2>Telefon Mikrofon</h2>
+<div id="durum">Hazır</div>
+<div id="detay" style="font-size:14px;color:#aaa"></div>
+
+<div id="pc" hidden>
+  <p>Aktarma sunucusu (TURN)</p>
+  <input id="t-url" placeholder="sunucu:3478"><br>
+  <input id="t-user" placeholder="kullanıcı adı"><br>
+  <input id="t-pass" placeholder="şifre"><br>
+  <button id="baslat">1) Başlat</button><br>
+  <select id="cikis" hidden></select>
+  <div id="qr"></div>
+  <a id="link"></a>
+  <audio id="ses" autoplay></audio>
+</div>
+
+<div id="tel" hidden>
+  <button id="ac">Mikrofonu Aç</button>
+  <button id="sustur" hidden>Sustur</button>
+  <p>Ekran açık ve bu sayfa önde kalsın.</p>
+</div>
+
+<script src="https://cdn.jsdelivr.net/npm/peerjs@1.5.4/dist/peerjs.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/qrcode-generator@1.4.4/qrcode.js"></script>
+<script>
+const $ = id => document.getElementById(id);
+const durum = t => $('durum').textContent = t;
+const [hedef, turnKod] = location.hash.slice(1).split('~');
+let turn = null;
+try { if (turnKod) turn = JSON.parse(atob(turnKod)); } catch (e) {}
+
+function ayar() {
+  const s = [{urls: 'stun:stun.l.google.com:19302'}];
+  if (turn) s.push({
+    urls: ['turn:' + turn.url, 'turn:' + turn.url + '?transport=tcp'],
+    username: turn.user, credential: turn.pass
+  });
+  return {config: {iceServers: s}};
+}
+let peer;
+
+function peerKur(id, hazir) {
+  peer = id ? new Peer(id, ayar()) : new Peer(ayar());
+  peer.on('open', hazir);
+  peer.on('disconnected', () => setTimeout(() => {
+    if (!peer.destroyed && peer.disconnected) peer.reconnect();
+  }, 2000));
+  peer.on('error', e => {
+    durum('Yeniden deneniyor... (' + e.type + ')');
+    if (peer.destroyed || e.type === 'unavailable-id')
+      setTimeout(() => { peer.destroy(); peerKur(id, hazir); }, 3000);
+  });
+  if (!hedef) peer.on('call', gelenArama);
+}
+
+/* Sorun bulmak için: bağlantı durumu ve bulunan adres türleri */
+async function detayYaz(pc) {
+  const biz = new Set(), karsi = new Set();
+  (await pc.getStats()).forEach(r => {
+    if (r.type === 'local-candidate') biz.add(r.candidateType);
+    if (r.type === 'remote-candidate') karsi.add(r.candidateType);
+  });
+  $('detay').textContent = 'Kod v3 | durum: ' + pc.connectionState +
+    ' | bu cihaz: ' + ([...biz].join(',') || 'yok') +
+    ' | karşı: ' + ([...karsi].join(',') || 'yok');
+}
+
+/* ---------- BİLGİSAYAR ---------- */
+let aktif;
+function gelenArama(c) {
+  if (aktif) aktif.close();
+  aktif = c;
+  c.answer();
+  c.on('stream', s => {
+    $('ses').srcObject = s;
+    $('ses').play();
+  });
+  const izle = setInterval(async () => {
+    if (aktif !== c || !c.peerConnection) return clearInterval(izle);
+    const d = c.peerConnection.connectionState;
+    durum(d === 'connected' ? '✅ Telefon bağlı' : 'Telefon aradı, ses yolu kuruluyor...');
+    await detayYaz(c.peerConnection);
+  }, 1000);
+  c.on('close', () => { if (aktif === c) durum('Telefon bekleniyor...'); });
+}
+
+async function cikislariListele() {
+  try {
+    const izin = await navigator.mediaDevices.getUserMedia({audio: true});
+    izin.getTracks().forEach(t => t.stop());
+  } catch (e) {
+    durum('Ses cihazı bulunamadı. VB-CABLE kurulu mu?');
+  }
+  if (!$('ses').setSinkId) return;
+  const liste = (await navigator.mediaDevices.enumerateDevices())
+    .filter(d => d.kind === 'audiooutput' && d.label);
+  $('cikis').replaceChildren(...liste.map(d => new Option(d.label, d.deviceId)));
+  const kablo = liste.find(d => d.label.includes('CABLE Input'));
+  if (kablo) {
+    $('cikis').value = kablo.deviceId;
+    await $('ses').setSinkId(kablo.deviceId);
+  }
+  $('cikis').hidden = !liste.length;
+}
+
+function bilgisayar() {
+  $('pc').hidden = false;
+  $('cikis').onchange = () => $('ses').setSinkId($('cikis').value);
+  try {
+    const k = JSON.parse(localStorage.getItem('turn'));
+    if (k) { $('t-url').value = k.url; $('t-user').value = k.user; $('t-pass').value = k.pass; }
+  } catch (e) {}
+  $('baslat').onclick = async () => {
+    $('baslat').hidden = true;
+    const url = $('t-url').value.trim().replace(/^turns?:/, '');
+    if (url) {
+      turn = {url, user: $('t-user').value.trim(), pass: $('t-pass').value.trim()};
+      try { localStorage.setItem('turn', JSON.stringify(turn)); } catch (e) {}
+    }
+    await cikislariListele();
+    let id;
+    try { id = localStorage.getItem('mikId'); } catch (e) {}
+    if (!id) {
+      id = 'mik-' + Array.from(crypto.getRandomValues(new Uint32Array(3)), n => n.toString(36)).join('');
+      try { localStorage.setItem('mikId', id); } catch (e) {}
+    }
+    peerKur(id, () => {
+      const url = location.href.split('#')[0] + '#' + id + (turn ? '~' + btoa(JSON.stringify(turn)) : '');
+      $('link').href = $('link').textContent = url;
+      const q = qrcode(0, 'M');
+      q.addData(url);
+      q.make();
+      $('qr').innerHTML = q.createImgTag(5);
+      if (!$('ses').srcObject) durum('Telefonla QR kodu okut');
+    });
+  };
+}
+
+/* ---------- TELEFON ---------- */
+let mik, arama, baslangic = 0, kopuk = 0, kilit, sessiz = false, aliniyor = false;
+
+async function mikrofonAl() {
+  if (aliniyor) return;
+  aliniyor = true;
+  try {
+    mik = await navigator.mediaDevices.getUserMedia({
+      audio: {echoCancellation: true, noiseSuppression: true, autoGainControl: true}
+    });
+    mik.getAudioTracks()[0].enabled = !sessiz;
+    if (arama) arama.close();
+    arama = null;
+  } finally { aliniyor = false; }
+}
+
+function ara() {
+  if (!peer || !peer.open) return;
+  if (arama) arama.close();
+  arama = peer.call(hedef, mik);
+  baslangic = Date.now();
+  kopuk = 0;
+  durum('Bağlanıyor...');
+}
+
+async function ekraniAcikTut() {
+  try { kilit = await navigator.wakeLock.request('screen'); } catch (e) {}
+}
+
+/* Her 2 saniyede bağlantıyı kontrol eder, koptuysa yeniden bağlanır */
+async function kontrol() {
+  if (!mik || mik.getAudioTracks()[0].readyState === 'ended') {
+    try { await mikrofonAl(); } catch (e) { return durum('Mikrofon alınamadı'); }
+  }
+  if (peer.disconnected && !peer.destroyed) peer.reconnect();
+  const s = arama && arama.peerConnection && arama.peerConnection.connectionState;
+  if (arama && arama.peerConnection) await detayYaz(arama.peerConnection);
+  if (s === 'connected') { kopuk = 0; return durum(sessiz ? '🔇 Susturuldu' : '🎙️ Bağlı, konuşabilirsin'); }
+  kopuk++;
+  if (!arama || s === 'failed' || s === 'closed' || (s === 'disconnected' && kopuk > 3) || Date.now() - baslangic > 10000) ara();
+}
+
+function telefon() {
+  $('tel').hidden = false;
+  $('ac').onclick = async () => {
+    try { await mikrofonAl(); }
+    catch (e) { return durum('Mikrofon izni ver ve tekrar dene'); }
+    $('ac').hidden = true;
+    $('sustur').hidden = false;
+    ekraniAcikTut();
+    peerKur(null, ara);
+    setInterval(kontrol, 2000);
+  };
+  $('sustur').onclick = () => {
+    sessiz = !sessiz;
+    mik.getAudioTracks()[0].enabled = !sessiz;
+    $('sustur').textContent = sessiz ? 'Sesi Aç' : 'Sustur';
+  };
+  document.addEventListener('visibilitychange', () => {
+    if (!document.hidden && mik) ekraniAcikTut();
+  });
+}
+
+hedef ? telefon() : bilgisayar();
+</script>
+</body>
+</html>
